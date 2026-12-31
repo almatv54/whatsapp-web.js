@@ -138,8 +138,25 @@ class Client extends EventEmitter {
 
             const needAuthHandle = await this.pupPage.waitForFunction(
                 () => {
-                    const state = window.require('WAWebBackendEventBus')
-                        .BackendEventBus.socketState;
+                    let state = null;
+                    try {
+                        state = window.require('WAWebBackendEventBus')
+                            ?.BackendEventBus?.socketState;
+                    } catch {
+                        // Fall through to WAWebSocketModel outside /login
+                    }
+                    if (
+                        !state &&
+                        !window.location.pathname.startsWith('/login')
+                    ) {
+                        try {
+                            state =
+                                window.require('WAWebSocketModel')?.Socket
+                                    ?.state;
+                        } catch {
+                            return false;
+                        }
+                    }
                     if (
                         !state ||
                         state === 'OPENING' ||
@@ -153,8 +170,9 @@ class Client extends EventEmitter {
                         state,
                     };
                 },
-                { timeout: authTimeout },
+                { timeout: authTimeout, signal: abort.signal },
             );
+            if (abort.signal.aborted) return;
             const needAuthentication = await needAuthHandle.jsonValue();
 
             if (needAuthentication.need) {
@@ -332,6 +350,29 @@ class Client extends EventEmitter {
                                 throw 'ready timeout';
                             });
 
+                        await this.pupPage
+                            .waitForFunction(
+                                () => {
+                                    try {
+                                        return Boolean(
+                                            window.require('WAWebCollections')
+                                                ?.Msg &&
+                                                window.require(
+                                                    'WAWebUserPrefsMeUser',
+                                                ) &&
+                                                window.require('WAWebConnModel')
+                                                    ?.Conn,
+                                        );
+                                    } catch {
+                                        return false;
+                                    }
+                                },
+                                { timeout: 30000 },
+                            )
+                            .catch(() => {
+                                throw 'ready timeout';
+                            });
+
                         /**
                          * Current connection information
                          * @type {ClientInfo}
@@ -381,6 +422,7 @@ class Client extends EventEmitter {
                 this.pupPage,
                 'onLogoutEvent',
                 async () => {
+                    if (this.lastLoggedOut) return;
                     this.lastLoggedOut = true;
                     await this.pupPage
                         .waitForNavigation({ waitUntil: 'load', timeout: 5000 })
@@ -389,8 +431,16 @@ class Client extends EventEmitter {
             );
             await this.pupPage.evaluate(() => {
                 const Cmd = window.require('WAWebCmd').Cmd;
+                let BackendEventBus = null;
+                try {
+                    BackendEventBus = window.require(
+                        'WAWebBackendEventBus',
+                    )?.BackendEventBus;
+                } catch {
+                    // Older WhatsApp Web build without WAWebBackendEventBus
+                }
 
-                let listeners = [
+                const listeners = [
                     [
                         Cmd,
                         'offline_progress_update_from_bridge',
@@ -417,30 +467,47 @@ class Client extends EventEmitter {
                         },
                     ],
                 ];
-                const loginRoute =
-                    window.location.pathname.startsWith('/login');
+
+                if (BackendEventBus) {
+                    listeners.push([
+                        BackendEventBus,
+                        'logout',
+                        async () => {
+                            await window.onLogoutEvent();
+                        },
+                    ]);
+                }
+
                 let Socket = null;
-                if (loginRoute) {
-                    Socket = window.require(
-                        'WAWebBackendEventBus',
-                    ).BackendEventBus;
-                    Socket.hasSynced = Socket.isMainStreamReadyMd;
-                    listeners.push([
-                        Socket,
-                        'set_socket_state',
-                        (state) => {
-                            window.onAuthAppStateChangedEvent(state);
-                        },
-                    ]);
-                    listeners.push([
-                        Socket,
-                        'open_socket_stream',
-                        () => {
-                            window.onAppStateHasSyncedEvent();
-                        },
-                    ]);
-                } else {
-                    Socket = window.require('WAWebSocketModel').Socket;
+                if (!window.location.pathname.startsWith('/login')) {
+                    try {
+                        Socket = window.require('WAWebSocketModel')?.Socket;
+                    } catch {
+                        // Fall back to BackendEventBus when WAWebSocketModel is unavailable
+                    }
+                }
+
+                let syncedTriggered = false;
+                const triggerHasSyncedOnce = () => {
+                    if (syncedTriggered) return;
+                    syncedTriggered = true;
+                    window.onAppStateHasSyncedEvent();
+                };
+
+                const checkCriticalSyncAndNotify = async () => {
+                    try {
+                        const synced = await window
+                            .require('WAWebUserPrefsAppStateSync')
+                            .getAllCriticalDataSynced();
+                        if (!synced) return;
+                    } catch {
+                        return;
+                    }
+                    triggerHasSyncedOnce();
+                };
+
+                let alreadySynced = false;
+                if (Socket) {
                     listeners.push([
                         Socket,
                         'change:state',
@@ -452,9 +519,36 @@ class Client extends EventEmitter {
                         Socket,
                         'change:hasSynced',
                         () => {
-                            window.onAppStateHasSyncedEvent();
+                            if (Socket.hasSynced) {
+                                triggerHasSyncedOnce();
+                            }
                         },
                     ]);
+                    alreadySynced = Socket.hasSynced === true;
+                } else if (BackendEventBus) {
+                    listeners.push([
+                        BackendEventBus,
+                        'set_socket_state',
+                        (state) => {
+                            window.onAuthAppStateChangedEvent(state);
+                        },
+                    ]);
+                    listeners.push([
+                        BackendEventBus,
+                        'on_critical_sync_done',
+                        () => {
+                            triggerHasSyncedOnce();
+                        },
+                    ]);
+                    listeners.push([
+                        BackendEventBus,
+                        'main_stream_mode_ready',
+                        () => {
+                            checkCriticalSyncAndNotify();
+                        },
+                    ]);
+                    alreadySynced =
+                        BackendEventBus.isMainStreamReadyMd === true;
                 }
 
                 // Clean up old listeners to prevent accumulation on re-inject
@@ -473,8 +567,12 @@ class Client extends EventEmitter {
                 // If hasSynced is already true, Backbone won't fire change:hasSynced (no transition).
                 // If hasSynced is false, the listener above will catch the future transition.
                 const storeInjected = typeof window.WWebJS !== 'undefined';
-                if (Socket.hasSynced === true && !storeInjected) {
-                    window.onAppStateHasSyncedEvent();
+                if (alreadySynced && !storeInjected) {
+                    if (Socket) {
+                        triggerHasSyncedOnce();
+                    } else if (BackendEventBus) {
+                        checkCriticalSyncAndNotify();
+                    }
                 }
             });
         } catch (err) {
@@ -625,8 +723,22 @@ class Client extends EventEmitter {
                     clearInterval(window.codeInterval); // remove existing interval
                 }
                 window.codeInterval = setInterval(async () => {
-                    const state = window.require('WAWebBackendEventBus')
-                        .BackendEventBus.socketState;
+                    let state = null;
+                    try {
+                        state = window.require('WAWebBackendEventBus')
+                            ?.BackendEventBus?.socketState;
+                    } catch {
+                        // Fall through to WAWebSocketModel
+                    }
+                    if (!state) {
+                        try {
+                            state =
+                                window.require('WAWebSocketModel')?.Socket
+                                    ?.state;
+                        } catch {
+                            return;
+                        }
+                    }
                     if (state != 'UNPAIRED' && state != 'UNPAIRED_IDLE') {
                         clearInterval(window.codeInterval);
                         return;
@@ -1102,7 +1214,12 @@ class Client extends EventEmitter {
 
         await this.pupPage.evaluate(() => {
             const { Msg, Chat } = window.require('WAWebCollections');
-            const AppState = window.require('WAWebSocketModel').Socket;
+            let AppState = null;
+            try {
+                AppState = window.require('WAWebSocketModel')?.Socket;
+            } catch {
+                // Fall back to BackendEventBus when WAWebSocketModel is unavailable
+            }
 
             // Enable placeholder message resend (recovery for ciphertext messages)
             const gatingUtils = window.require('WAWebSyncGatingUtils');
@@ -1141,9 +1258,21 @@ class Client extends EventEmitter {
                     prevBody,
                 );
             });
-            AppState.on('change:state', (_AppState, state) => {
-                window.onAppStateChangedEvent(state);
-            });
+            if (AppState) {
+                AppState.on('change:state', (_AppState, state) => {
+                    window.onAppStateChangedEvent(state);
+                });
+            } else {
+                try {
+                    window
+                        .require('WAWebBackendEventBus')
+                        ?.BackendEventBus?.on('set_socket_state', (state) => {
+                            window.onAppStateChangedEvent(state);
+                        });
+                } catch {
+                    // Neither WAWebSocketModel nor WAWebBackendEventBus is available
+                }
+            }
             window
                 .require('WAWebConnModel')
                 .Conn.on('change:battery', (state) => {
@@ -1373,6 +1502,14 @@ class Client extends EventEmitter {
      */
     async logout() {
         await this.pupPage.evaluate(() => {
+            try {
+                const socket = window.require('WAWebSocketModel')?.Socket;
+                if (typeof socket?.logout === 'function') {
+                    return socket.logout();
+                }
+            } catch {
+                // Fall back to BackendEventBus
+            }
             return window
                 .require('WAWebBackendEventBus')
                 .BackendEventBus.triggerLogout();
@@ -2061,10 +2198,18 @@ class Client extends EventEmitter {
      */
     async getState() {
         return await this.pupPage.evaluate(() => {
-            return (
-                window.require('WAWebBackendEventBus').BackendEventBus
-                    .socketState ?? null
-            );
+            try {
+                const state = window.require('WAWebBackendEventBus')
+                    ?.BackendEventBus?.socketState;
+                if (state != null) return state;
+            } catch {
+                // Fall back to WAWebSocketModel
+            }
+            try {
+                return window.require('WAWebSocketModel')?.Socket?.state ?? null;
+            } catch {
+                return null;
+            }
         });
     }
 
@@ -2292,9 +2437,17 @@ class Client extends EventEmitter {
      */
     async resetState() {
         await this.pupPage.evaluate(() => {
-            window
-                .require('WAWebBackendEventBus')
-                .BackendEventBus.triggerReconnectSocket();
+            try {
+                const bus = window.require('WAWebBackendEventBus')
+                    ?.BackendEventBus;
+                if (typeof bus?.triggerReconnectSocket === 'function') {
+                    bus.triggerReconnectSocket();
+                    return;
+                }
+            } catch {
+                // Fall back to WAWebSocketModel
+            }
+            window.require('WAWebSocketModel').Socket.reconnect();
         });
     }
 
