@@ -217,11 +217,14 @@ class Client extends EventEmitter {
                         pairWithPhoneNumber.intervalMs,
                     );
                 } else {
-                    let qrRetries = 0;
+                    this._qrRetries = 0;
 
-                    this.on(Events.LOADING_SCREEN, () => {
-                        qrRetries = 0;
-                    });
+                    if (!this._qrLoadingListenerRegistered) {
+                        this._qrLoadingListenerRegistered = true;
+                        this.on(Events.LOADING_SCREEN, () => {
+                            this._qrRetries = 0;
+                        });
+                    }
 
                     await exposeFunctionIfAbsent(
                         this.pupPage,
@@ -234,8 +237,10 @@ class Client extends EventEmitter {
                              */
                             this.emit(Events.QR_RECEIVED, qr);
                             if (this.options.qrMaxRetries > 0) {
-                                qrRetries++;
-                                if (qrRetries > this.options.qrMaxRetries) {
+                                this._qrRetries++;
+                                if (
+                                    this._qrRetries > this.options.qrMaxRetries
+                                ) {
                                     this.emit(
                                         Events.DISCONNECTED,
                                         'Max qrcode retries reached',
@@ -276,26 +281,138 @@ class Client extends EventEmitter {
                             ',' +
                             platform;
 
-                        const onRefChange = (_, ref) => {
-                            if (ref == null) return;
-                            window.onQRChangedEvent(getQR(ref));
+                        if (typeof window._wwjsQrCleanup === 'function') {
+                            window._wwjsQrCleanup();
+                        }
+
+                        const Conn = window.require('WAWebConnModel').Conn;
+                        let paintedQRSeen = false;
+                        let fallbackTimer = null;
+
+                        const emitQR = (code) => {
+                            if (!code || code === window._wwjsLastQR) return;
+                            window._wwjsLastQR = code;
+                            window.onQRChangedEvent(code);
                         };
 
-                        window.onQRChangedEvent(
-                            getQR(window.require('WAWebConnModel').Conn.ref),
-                        ); // initial qr
-                        window
-                            .require('WAWebConnModel')
-                            .Conn.on('change:ref', onRefChange); // future QR changes
+                        const emitPaintedQR = () => {
+                            const holder = document.querySelector(
+                                '[data-ref]:has(canvas)',
+                            );
+                            const code = holder?.getAttribute('data-ref');
+                            if (!code) {
+                                return false;
+                            }
+                            paintedQRSeen = true;
+                            if (fallbackTimer !== null) {
+                                clearTimeout(fallbackTimer);
+                                fallbackTimer = null;
+                            }
+                            emitQR(code);
+                            return true;
+                        };
 
-                        // Remove QR listener once authentication succeeds
-                        window
-                            .require('WAWebBackendEventBus')
-                            .BackendEventBus.on('open_socket_stream', () => {
-                                window
-                                    .require('WAWebConnModel')
-                                    .Conn.off('change:ref', onRefChange);
-                            });
+                        const scheduleFallbackQR = (fallbackRef) => {
+                            if (fallbackTimer !== null) {
+                                clearTimeout(fallbackTimer);
+                            }
+                            fallbackTimer = setTimeout(() => {
+                                fallbackTimer = null;
+                                if (!paintedQRSeen) {
+                                    const latestRef = Conn.ref ?? fallbackRef;
+                                    if (latestRef) emitQR(getQR(latestRef));
+                                }
+                            }, 1500);
+                        };
+
+                        const onRefChange = (_, ref) => {
+                            if (ref == null) return;
+                            if (!emitPaintedQR() && !paintedQRSeen) {
+                                scheduleFallbackQR(ref);
+                            }
+                        };
+
+                        const qrObserver = new MutationObserver(() => {
+                            emitPaintedQR();
+                        });
+                        qrObserver.observe(document.body, {
+                            subtree: true,
+                            childList: true,
+                            attributes: true,
+                            attributeFilter: ['data-ref'],
+                        });
+
+                        Conn.on('change:ref', onRefChange);
+
+                        if (!emitPaintedQR()) {
+                            scheduleFallbackQR(Conn.ref);
+                        }
+
+                        const syncCleanups = [];
+                        const cleanup = () => {
+                            if (fallbackTimer !== null) {
+                                clearTimeout(fallbackTimer);
+                                fallbackTimer = null;
+                            }
+                            qrObserver.disconnect();
+                            Conn.off('change:ref', onRefChange);
+                            for (const [obj, event, fn] of syncCleanups) {
+                                obj.off(event, fn);
+                            }
+                            syncCleanups.length = 0;
+                            if (window._wwjsQrCleanup === cleanup) {
+                                window._wwjsQrCleanup = null;
+                            }
+                        };
+                        const onAuthSuccess = () => {
+                            window._wwjsLastQR = null;
+                            cleanup();
+                        };
+
+                        // Remove QR listeners once authentication succeeds
+                        try {
+                            const bus = window.require(
+                                'WAWebBackendEventBus',
+                            )?.BackendEventBus;
+                            if (bus) {
+                                bus.on('open_socket_stream', onAuthSuccess);
+                                bus.on('on_critical_sync_done', onAuthSuccess);
+                                syncCleanups.push(
+                                    [bus, 'open_socket_stream', onAuthSuccess],
+                                    [
+                                        bus,
+                                        'on_critical_sync_done',
+                                        onAuthSuccess,
+                                    ],
+                                );
+                            }
+                        } catch {
+                            // Fall through to WAWebSocketModel
+                        }
+                        if (
+                            syncCleanups.length === 0 &&
+                            !window.location.pathname.startsWith('/login')
+                        ) {
+                            try {
+                                const socket =
+                                    window.require('WAWebSocketModel')?.Socket;
+                                if (socket) {
+                                    socket.on(
+                                        'change:hasSynced',
+                                        onAuthSuccess,
+                                    );
+                                    syncCleanups.push([
+                                        socket,
+                                        'change:hasSynced',
+                                        onAuthSuccess,
+                                    ]);
+                                }
+                            } catch {
+                                // Ignore if neither model is available yet
+                            }
+                        }
+
+                        window._wwjsQrCleanup = cleanup;
                     });
                 }
             }
@@ -309,9 +426,26 @@ class Client extends EventEmitter {
                         !pairWithPhoneNumber.phoneNumber
                     ) {
                         // refresh qr code
-                        await this.pupPage.evaluate(() => {
-                            window.require('WAWebCmd').Cmd.refreshQR();
-                        });
+                        await this.pupPage
+                            .evaluate(() => {
+                                try {
+                                    const bus = window.require(
+                                        'WAWebBackendEventBus',
+                                    )?.BackendEventBus;
+                                    if (
+                                        typeof bus?.triggerRefreshQR ===
+                                        'function'
+                                    ) {
+                                        return bus.triggerRefreshQR();
+                                    }
+                                } catch {
+                                    // Fall through to legacy WAWebCmd.Cmd.refreshQR
+                                }
+                                return window
+                                    .require('WAWebCmd')
+                                    ?.Cmd?.refreshQR?.();
+                            })
+                            .catch(() => {});
                     }
                 },
             );
