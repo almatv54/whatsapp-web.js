@@ -106,6 +106,9 @@ class Client extends EventEmitter {
         this._injectQueue = Promise.resolve();
         this._injectSeq = 0;
         this._destroyed = false;
+        this._readySetupPromise = null;
+        this._logoutPromise = null;
+        this._destroyPromise = null;
 
         Util.setFfmpegPath(this.options.ffmpegPath);
     }
@@ -454,103 +457,126 @@ class Client extends EventEmitter {
                 this.pupPage,
                 'onAppStateHasSyncedEvent',
                 async () => {
-                    const authEventPayload =
-                        await this.authStrategy.getAuthEventPayload();
-                    /**
-                     * Emitted when authentication is successful
-                     * @event Client#authenticated
-                     */
-                    this.emit(Events.AUTHENTICATED, authEventPayload);
+                    if (this._readySetupPromise) {
+                        await this._readySetupPromise;
+                        return;
+                    }
 
-                    const injected = await this.pupPage.evaluate(async () => {
-                        return typeof window.WWebJS !== 'undefined';
-                    });
-
-                    if (!injected) {
-                        if (
-                            this.options.webVersionCache.type === 'local' &&
-                            this.currentIndexHtml
-                        ) {
-                            const { type: webCacheType, ...webCacheOptions } =
-                                this.options.webVersionCache;
-                            const webCache = WebCacheFactory.createWebCache(
-                                webCacheType,
-                                webCacheOptions,
-                            );
-
-                            await webCache.persist(
-                                this.currentIndexHtml,
-                                version,
-                            );
-                        }
-
-                        // Load util functions (serializers, helper functions)
-                        await this.pupPage.evaluate(LoadUtils);
-
-                        await this.pupPage
-                            .waitForFunction(
-                                'typeof window.WWebJS !== "undefined"',
-                                { timeout: 30000 },
-                            )
-                            .catch(() => {
-                                throw 'ready timeout';
-                            });
-
-                        await this.pupPage
-                            .waitForFunction(
-                                () => {
-                                    try {
-                                        return Boolean(
-                                            window.require('WAWebCollections')
-                                                ?.Msg &&
-                                                window.require(
-                                                    'WAWebUserPrefsMeUser',
-                                                ) &&
-                                                window.require('WAWebConnModel')
-                                                    ?.Conn,
-                                        );
-                                    } catch {
-                                        return false;
-                                    }
-                                },
-                                { timeout: 30000 },
-                            )
-                            .catch(() => {
-                                throw 'ready timeout';
-                            });
-
+                    const setupPromise = (async () => {
+                        const authEventPayload =
+                            await this.authStrategy.getAuthEventPayload();
                         /**
-                         * Current connection information
-                         * @type {ClientInfo}
+                         * Emitted when authentication is successful
+                         * @event Client#authenticated
                          */
-                        this.info = new ClientInfo(
-                            this,
-                            await this.pupPage.evaluate(() => {
-                                return {
-                                    ...window
-                                        .require('WAWebConnModel')
-                                        .Conn.serialize(),
-                                    wid:
-                                        window
-                                            .require('WAWebUserPrefsMeUser')
-                                            .getMaybeMePnUser() ||
-                                        window
-                                            .require('WAWebUserPrefsMeUser')
-                                            .getMaybeMeLidUser(),
-                                };
-                            }),
+                        this.emit(Events.AUTHENTICATED, authEventPayload);
+
+                        const injected = await this.pupPage.evaluate(
+                            async () => {
+                                return typeof window.WWebJS !== 'undefined';
+                            },
                         );
 
-                        this.interface = new InterfaceController(this);
+                        if (!injected) {
+                            if (
+                                this.options.webVersionCache.type === 'local' &&
+                                this.currentIndexHtml
+                            ) {
+                                const {
+                                    type: webCacheType,
+                                    ...webCacheOptions
+                                } = this.options.webVersionCache;
+                                const webCache = WebCacheFactory.createWebCache(
+                                    webCacheType,
+                                    webCacheOptions,
+                                );
 
-                        await this.attachEventListeners();
+                                await webCache.persist(
+                                    this.currentIndexHtml,
+                                    version,
+                                );
+                            }
+
+                            // Load util functions (serializers, helper functions)
+                            await this.pupPage.evaluate(LoadUtils);
+
+                            await this.pupPage
+                                .waitForFunction(
+                                    'typeof window.WWebJS !== "undefined"',
+                                    { timeout: 30000 },
+                                )
+                                .catch(() => {
+                                    throw 'ready timeout';
+                                });
+
+                            await this.pupPage
+                                .waitForFunction(
+                                    () => {
+                                        try {
+                                            return Boolean(
+                                                window.require(
+                                                    'WAWebCollections',
+                                                )?.Msg &&
+                                                    window.require(
+                                                        'WAWebUserPrefsMeUser',
+                                                    ) &&
+                                                    window.require(
+                                                        'WAWebConnModel',
+                                                    )?.Conn,
+                                            );
+                                        } catch {
+                                            return false;
+                                        }
+                                    },
+                                    { timeout: 30000 },
+                                )
+                                .catch(() => {
+                                    throw 'ready timeout';
+                                });
+
+                            /**
+                             * Current connection information
+                             * @type {ClientInfo}
+                             */
+                            this.info = new ClientInfo(
+                                this,
+                                await this.pupPage.evaluate(() => {
+                                    return {
+                                        ...window
+                                            .require('WAWebConnModel')
+                                            .Conn.serialize(),
+                                        wid:
+                                            window
+                                                .require('WAWebUserPrefsMeUser')
+                                                .getMaybeMePnUser() ||
+                                            window
+                                                .require('WAWebUserPrefsMeUser')
+                                                .getMaybeMeLidUser(),
+                                    };
+                                }),
+                            );
+
+                            this.interface = new InterfaceController(this);
+
+                            await this.attachEventListeners();
+                        }
+                        /**
+                         * Emitted when the client has initialized and is ready to receive messages.
+                         * @event Client#ready
+                         */
+                        this.emit(Events.READY);
+                        this.authStrategy.afterAuthReady();
+                    })();
+
+                    this._readySetupPromise = setupPromise;
+
+                    try {
+                        await setupPromise;
+                    } finally {
+                        if (this._readySetupPromise === setupPromise) {
+                            this._readySetupPromise = null;
+                        }
                     }
-                    /**
-                     * Emitted when the client has initialized and is ready to receive messages.
-                     * @event Client#ready
-                     */
-                    this.emit(Events.READY);
-                    this.authStrategy.afterAuthReady();
                 },
             );
             let lastPercent = null;
@@ -742,6 +768,7 @@ class Client extends EventEmitter {
      */
     async initialize({ bypassInjectQueue = false } = {}) {
         this._destroyed = false;
+        this._readySetupPromise = null;
         let /**
              * @type {puppeteer.Browser}
              */
@@ -851,21 +878,27 @@ class Client extends EventEmitter {
 
     async _handleFrameNavigated(frame) {
         if (frame.parentFrame() !== null) return;
-        if (this._destroyed) return;
+        if (this._destroyed || this._destroyPromise) return;
 
         const isLogout =
             frame.url().includes('post_logout=1') || this.lastLoggedOut;
 
         if (isLogout) {
+            this.lastLoggedOut = true;
+            this._readySetupPromise = null;
             this.emit(Events.DISCONNECTED, 'LOGOUT');
-            await this.authStrategy.logout();
-            if (this._destroyed) return;
+            if (this._destroyed || this._destroyPromise) return;
+            this._logoutPromise = this.authStrategy.logout().finally(() => {
+                this._logoutPromise = null;
+            });
+            await this._logoutPromise;
+            if (this._destroyed || this._destroyPromise) return;
+            this.lastLoggedOut = false;
             await this.authStrategy.beforeBrowserInitialized();
             await this.authStrategy.afterBrowserInitialized();
-            this.lastLoggedOut = false;
         }
 
-        if (this._destroyed) return;
+        if (this._destroyed || this._destroyPromise) return;
 
         const storeAvailable = await this.pupPage.evaluate(() => {
             return typeof window.WWebJS !== 'undefined';
@@ -1225,6 +1258,12 @@ class Client extends EventEmitter {
                 }
 
                 if (!ACCEPTED_STATES.includes(state)) {
+                    if (
+                        state === WAState.UNPAIRED ||
+                        state === WAState.UNPAIRED_IDLE
+                    ) {
+                        this.lastLoggedOut = true;
+                    }
                     /**
                      * Emitted when the client has been disconnected
                      * @event Client#disconnected
@@ -1232,7 +1271,7 @@ class Client extends EventEmitter {
                      */
                     await this.authStrategy.disconnect();
                     this.emit(Events.DISCONNECTED, state);
-                    this.destroy();
+                    await this.destroy();
                 }
             },
         );
@@ -1676,16 +1715,36 @@ class Client extends EventEmitter {
      * Closes the client
      */
     async destroy() {
-        this._destroyed = true;
-        if (this._injectAbort) this._injectAbort.abort();
-        this._framenavigatedRegistered = false;
-
-        const browser = this.pupBrowser;
-        const isConnected = browser?.isConnected?.();
-        if (isConnected) {
-            await browser.close();
+        if (this._destroyPromise) {
+            return this._destroyPromise;
         }
-        await this.authStrategy.destroy();
+
+        this._destroyPromise = (async () => {
+            this._destroyed = true;
+            if (this._injectAbort) this._injectAbort.abort();
+            this._framenavigatedRegistered = false;
+            this._readySetupPromise = null;
+            const needsLogoutCleanup =
+                this.lastLoggedOut || Boolean(this._logoutPromise);
+
+            const browser = this.pupBrowser;
+            const isConnected = browser?.isConnected?.();
+            if (isConnected) {
+                await browser.close();
+            }
+            if (this._logoutPromise) {
+                await this._logoutPromise.catch(() => {});
+            }
+            if (needsLogoutCleanup) {
+                this.lastLoggedOut = false;
+                await this.authStrategy.logout();
+            }
+            await this.authStrategy.destroy();
+        })().finally(() => {
+            this._destroyPromise = null;
+        });
+
+        return this._destroyPromise;
     }
 
     /**
