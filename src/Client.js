@@ -103,6 +103,9 @@ class Client extends EventEmitter {
 
         this.currentIndexHtml = null;
         this.lastLoggedOut = false;
+        this._injectQueue = Promise.resolve();
+        this._injectSeq = 0;
+        this._destroyed = false;
 
         Util.setFfmpegPath(this.options.ffmpegPath);
     }
@@ -111,9 +114,18 @@ class Client extends EventEmitter {
      * Injection logic
      * Private function
      */
-    async inject() {
-        // Cancel any previous inject still running
+    inject() {
+        const seq = ++this._injectSeq;
         if (this._injectAbort) this._injectAbort.abort();
+        const injection = this._injectQueue
+            .catch(() => undefined)
+            .then(() => this._inject(seq));
+        this._injectQueue = injection;
+        return injection;
+    }
+
+    async _inject(seq) {
+        if (this._destroyed || seq !== this._injectSeq) return;
         const abort = new AbortController();
         this._injectAbort = abort;
 
@@ -192,7 +204,7 @@ class Client extends EventEmitter {
                     await this.destroy();
                     if (restart) {
                         // session restore failed so try again but without session to force new authentication
-                        return this.initialize();
+                        return this.initialize({ bypassInjectQueue: true });
                     }
                     return;
                 }
@@ -576,7 +588,13 @@ class Client extends EventEmitter {
                 }
             });
         } catch (err) {
-            if (abort.signal.aborted) return; // superseded by newer inject
+            if (
+                abort.signal.aborted ||
+                this._destroyed ||
+                seq !== this._injectSeq
+            ) {
+                return; // superseded by newer inject or client destroyed
+            }
             throw err;
         } finally {
             if (this._injectAbort === abort) {
@@ -588,7 +606,8 @@ class Client extends EventEmitter {
     /**
      * Sets up events and requirements, kicks off authentication request
      */
-    async initialize() {
+    async initialize({ bypassInjectQueue = false } = {}) {
+        this._destroyed = false;
         let /**
              * @type {puppeteer.Browser}
              */
@@ -604,86 +623,123 @@ class Client extends EventEmitter {
         await this.authStrategy.beforeBrowserInitialized();
 
         const puppeteerOpts = this.options.puppeteer;
-        if (
+        const connectingToExistingBrowser = Boolean(
             puppeteerOpts &&
-            (puppeteerOpts.browserWSEndpoint || puppeteerOpts.browserURL)
-        ) {
-            browser = await puppeteer.connect(puppeteerOpts);
-            page = await browser.newPage();
-        } else {
-            const browserArgs = [...(puppeteerOpts.args || [])];
-            if (
-                this.options.userAgent !== false &&
-                !browserArgs.find((arg) => arg.includes('--user-agent'))
-            ) {
-                browserArgs.push(`--user-agent=${this.options.userAgent}`);
+                (puppeteerOpts.browserWSEndpoint || puppeteerOpts.browserURL),
+        );
+
+        try {
+            if (connectingToExistingBrowser) {
+                browser = await puppeteer.connect(puppeteerOpts);
+                page = await browser.newPage();
+            } else {
+                const browserArgs = [...(puppeteerOpts.args || [])];
+                if (
+                    this.options.userAgent !== false &&
+                    !browserArgs.find((arg) => arg.includes('--user-agent'))
+                ) {
+                    browserArgs.push(`--user-agent=${this.options.userAgent}`);
+                }
+                // navigator.webdriver fix
+                browserArgs.push(
+                    '--disable-blink-features=AutomationControlled',
+                );
+
+                browser = await puppeteer.launch({
+                    ...puppeteerOpts,
+                    args: browserArgs,
+                });
+                page = (await browser.pages())[0];
             }
-            // navigator.webdriver fix
-            browserArgs.push('--disable-blink-features=AutomationControlled');
 
-            browser = await puppeteer.launch({
-                ...puppeteerOpts,
-                args: browserArgs,
+            if (this.options.proxyAuthentication !== undefined) {
+                await page.authenticate(this.options.proxyAuthentication);
+            }
+            if (this.options.userAgent !== false) {
+                await page.setUserAgent(this.options.userAgent);
+            }
+            if (this.options.bypassCSP) await page.setBypassCSP(true);
+
+            this.pupBrowser = browser;
+            this.pupPage = page;
+
+            await this.authStrategy.afterBrowserInitialized();
+            await this.initWebVersionCache();
+
+            if (this.options.evalOnNewDoc !== undefined) {
+                await page.evaluateOnNewDocument(this.options.evalOnNewDoc);
+            }
+
+            await page.goto(WhatsWebURL, {
+                waitUntil: 'load',
+                timeout: 0,
             });
-            page = (await browser.pages())[0];
+
+            // Register framenavigated BEFORE inject so that if navigation
+            // interrupts inject, the handler triggers a fresh inject.
+            this._registerFramenavigatedHandler();
+
+            if (bypassInjectQueue) {
+                await this._inject(this._injectSeq);
+            } else {
+                let current = this.inject();
+                while (true) {
+                    await current;
+                    if (this._destroyed || current === this._injectQueue) break;
+                    current = this._injectQueue;
+                }
+            }
+        } catch (err) {
+            const activeBrowser = this.pupBrowser || browser;
+            if (
+                !connectingToExistingBrowser &&
+                activeBrowser?.isConnected?.()
+            ) {
+                await activeBrowser.close().catch(() => {});
+            }
+            this.pupBrowser = null;
+            this.pupPage = null;
+            this._framenavigatedRegistered = false;
+            throw err;
         }
-
-        if (this.options.proxyAuthentication !== undefined) {
-            await page.authenticate(this.options.proxyAuthentication);
-        }
-        if (this.options.userAgent !== false) {
-            await page.setUserAgent(this.options.userAgent);
-        }
-        if (this.options.bypassCSP) await page.setBypassCSP(true);
-
-        this.pupBrowser = browser;
-        this.pupPage = page;
-
-        await this.authStrategy.afterBrowserInitialized();
-        await this.initWebVersionCache();
-
-        if (this.options.evalOnNewDoc !== undefined) {
-            await page.evaluateOnNewDocument(this.options.evalOnNewDoc);
-        }
-
-        await page.goto(WhatsWebURL, {
-            waitUntil: 'load',
-            timeout: 0,
-        });
-
-        // Register framenavigated BEFORE inject so that if navigation
-        // interrupts inject, the handler triggers a fresh inject.
-        this._registerFramenavigatedHandler();
-
-        await this.inject();
     }
 
     _registerFramenavigatedHandler() {
         if (this._framenavigatedRegistered) return;
         this._framenavigatedRegistered = true;
 
-        this.pupPage.on('framenavigated', async (frame) => {
-            if (frame.parentFrame() !== null) return;
-
-            const isLogout =
-                frame.url().includes('post_logout=1') || this.lastLoggedOut;
-
-            if (isLogout) {
-                this.emit(Events.DISCONNECTED, 'LOGOUT');
-                await this.authStrategy.logout();
-                await this.authStrategy.beforeBrowserInitialized();
-                await this.authStrategy.afterBrowserInitialized();
-                this.lastLoggedOut = false;
-            }
-
-            const storeAvailable = await this.pupPage.evaluate(() => {
-                return typeof window.WWebJS !== 'undefined';
+        this.pupPage.on('framenavigated', (frame) => {
+            this._handleFrameNavigated(frame).catch((error) => {
+                this.emit('inject_error', error);
             });
-
-            if (!isLogout && storeAvailable) return;
-
-            await this.inject();
         });
+    }
+
+    async _handleFrameNavigated(frame) {
+        if (frame.parentFrame() !== null) return;
+        if (this._destroyed) return;
+
+        const isLogout =
+            frame.url().includes('post_logout=1') || this.lastLoggedOut;
+
+        if (isLogout) {
+            this.emit(Events.DISCONNECTED, 'LOGOUT');
+            await this.authStrategy.logout();
+            if (this._destroyed) return;
+            await this.authStrategy.beforeBrowserInitialized();
+            await this.authStrategy.afterBrowserInitialized();
+            this.lastLoggedOut = false;
+        }
+
+        if (this._destroyed) return;
+
+        const storeAvailable = await this.pupPage.evaluate(() => {
+            return typeof window.WWebJS !== 'undefined';
+        });
+
+        if (!isLogout && storeAvailable) return;
+
+        await this.inject();
     }
 
     /**
@@ -1486,6 +1542,7 @@ class Client extends EventEmitter {
      * Closes the client
      */
     async destroy() {
+        this._destroyed = true;
         if (this._injectAbort) this._injectAbort.abort();
         this._framenavigatedRegistered = false;
 
